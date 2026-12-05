@@ -41,7 +41,8 @@ from tkinter import (
     Spinbox,
     LabelFrame,
     messagebox,
-    Frame
+    Frame,
+    Toplevel,
 )
 
 import Camera
@@ -53,6 +54,108 @@ from CNC import CNC
 from GCode import Block
 
 from Utils import N_
+
+# =============================================================================
+# Ask the user to confirm the probe is connected and the circuit closes,
+# showing the live state of the probe pin (GRBL 1.1 "Pn:P").
+# Returns True to proceed, False to cancel.
+# =============================================================================
+def probeCheck(widget, app, what=""):
+    top = Toplevel(widget)
+    top.title(_("Probe check"))
+    top.transient(widget.winfo_toplevel())
+    top.resizable(False, False)
+
+    frame = Frame(top, padx=15, pady=10)
+    frame.pack(fill=BOTH, expand=YES)
+
+    if what:
+        Label(frame, text=what, font="TkDefaultFont 11 bold").pack(
+            side=TOP, anchor=W, pady=(0, 6))
+    Label(
+        frame,
+        justify=LEFT,
+        text=_(
+            "Before probing make sure that:\n"
+            "  - the probe (clip and plate) is connected\n"
+            "  - the circuit closes: touch the plate with the tool/clip\n"
+            "    and check that the indicator below turns CLOSED"
+        ),
+    ).pack(side=TOP, anchor=W)
+
+    status = Label(frame, font="TkDefaultFont 14 bold", width=28, pady=6)
+    status.pack(side=TOP, pady=8)
+    seen = Label(frame, justify=LEFT)
+    seen.pack(side=TOP, anchor=W)
+
+    buttons = Frame(frame)
+    buttons.pack(side=BOTTOM, fill=X, pady=(10, 0))
+    result = [False]
+
+    def proceed(event=None):
+        if str(okBtn["state"]) == DISABLED:
+            return
+        result[0] = True
+        top.destroy()
+
+    def cancel(event=None):
+        top.destroy()
+
+    okBtn = Button(buttons, text=_("Proceed"), width=12, command=proceed)
+    okBtn.pack(side=RIGHT, padx=4)
+    Button(buttons, text=_("Cancel"), width=12, command=cancel).pack(
+        side=RIGHT, padx=4)
+
+    # The probe pin is reported only by GRBL 1.1 while connected
+    live = (
+        getattr(app, "serial", None) is not None
+        and getattr(app, "controller", "") == "GRBL1"
+    )
+    closedSeen = [False]
+
+    def update():
+        if not top.winfo_exists():
+            return
+        if not live:
+            status.config(text=_("Probe state not available"),
+                          background="LightGray")
+            seen.config(text=_("Check the probe manually before proceeding."))
+            return
+        closed = "P" in str(CNC.vars.get("pins", ""))
+        if closed:
+            closedSeen[0] = True
+            status.config(text=_("Probe circuit: CLOSED"),
+                          background="Orange")
+            seen.config(
+                text=_("Circuit is closed now: release the contact\n"
+                       "before proceeding, otherwise the probe will fail."),
+                foreground="DarkRed")
+            okBtn.config(state=DISABLED)
+        else:
+            status.config(text=_("Probe circuit: OPEN"),
+                          background="LightGreen")
+            if closedSeen[0]:
+                seen.config(text=_("Contact detected: the probe works."),
+                            foreground="DarkGreen")
+            else:
+                seen.config(
+                    text=_("Contact not yet detected: touch the plate\n"
+                           "to verify the circuit closes."),
+                    foreground="DarkOrange")
+            okBtn.config(state=NORMAL)
+        top.after(100, update)
+
+    update()
+    top.bind("<Escape>", cancel)
+    top.bind("<Return>", proceed)
+    top.protocol("WM_DELETE_WINDOW", cancel)
+    top.wait_visibility()
+    top.grab_set()
+    okBtn.focus_set()
+    top.wait_window()
+    return result[0]
+
+
 
 PROBE_CMD = [
     _("G38.2 stop on contact else error"),
@@ -265,6 +368,21 @@ class AutolevelGroup(CNCRibbon.ButtonGroup):
         )
         b.grid(row=row, column=col, padx=0, pady=0, sticky=NSEW)
         tkExtra.Balloon.set(b, _("Modify selected G-Code to match autolevel"))
+        self.addWidget(b)
+
+        row += 1
+        b = Ribbon.LabelButton(
+            self.frame,
+            self,
+            "<<AutolevelSave>>",
+            image=Utils.icons["save"],
+            text=_("Save"),
+            compound=LEFT,
+            anchor=W,
+            background=Ribbon._BACKGROUND,
+        )
+        b.grid(row=row, column=col, padx=0, pady=0, sticky=NSEW)
+        tkExtra.Balloon.set(b, _("Save probe data to file"))
         self.addWidget(b)
 
         # ---
@@ -897,19 +1015,8 @@ class ProbeFrame(CNCRibbon.PageFrame):
             self.goto2Probe()
 
     # -----------------------------------------------------------------------
-    def warnMessage(self):
-        if self.warn:
-            ans = messagebox.askquestion(
-                _("Probe connected?"),
-                _(
-                    "Please verify that the probe is connected.\n\n"
-                    + "Show this message again?"
-                ),
-                icon="warning",
-                parent=self.winfo_toplevel(),
-            )
-            if ans != YES:
-                self.warn = False
+    def warnMessage(self, what=""):
+        return probeCheck(self, self.app, what)
 
     # -----------------------------------------------------------------------
     # Probe one Point
@@ -924,7 +1031,9 @@ class ProbeFrame(CNCRibbon.PageFrame):
                 parent=self.winfo_toplevel(),
             )
             return
-        self.warnMessage()
+        if not self.warnMessage(_("Single probe")):
+            self.probeautogotonext = False
+            return
 
         cmd = str(CNC.vars["prbcmd"])
         ok = False
@@ -974,7 +1083,8 @@ class ProbeFrame(CNCRibbon.PageFrame):
     # Probe Center
     # -----------------------------------------------------------------------
     def probeCenter(self, event=None):
-        self.warnMessage()
+        if not self.warnMessage(_("Probe center")):
+            return
 
         cmd = f"G91 {CNC.vars['prbcmd']} F{CNC.vars['prbfeed']}"
         try:
@@ -1535,6 +1645,8 @@ class AutolevelFrame(CNCRibbon.PageFrame):
     # -----------------------------------------------------------------------
     def scan(self, event=None):
         if self.change():
+            return
+        if not probeCheck(self, self.app, _("Autolevel scan")):
             return
         self.event_generate("<<DrawProbe>>")
         # absolute
@@ -2272,6 +2384,8 @@ class ToolFrame(CNCRibbon.PageFrame):
         self.set()
         if self.check4Errors():
             return
+        if not probeCheck(self, self.app, _("Tool probe calibration")):
+            return
         lines = []
         lines.append("g53 g0 z[toolchangez]")
         lines.append("g53 g0 x[toolchangex] y[toolchangey]")
@@ -2313,6 +2427,8 @@ class ToolFrame(CNCRibbon.PageFrame):
     def change(self, event=None):
         self.set()
         if self.check4Errors():
+            return
+        if not probeCheck(self, self.app, _("Tool change probe")):
             return
         lines = self.app.cnc.toolChange(0)
         self.app.run(lines=lines)

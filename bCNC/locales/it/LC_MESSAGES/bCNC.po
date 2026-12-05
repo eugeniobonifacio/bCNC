@@ -6813,6 +6813,77 @@ msgid "Generated: Zig-Zag"
 msgstr "Zig-Zag generato"
 
 # machine translation, needs review
+#: bCNC/ProbePage.py (probeCheck)
+msgid "Probe check"
+msgstr "Controllo sonda"
+
+msgid ""
+"Before probing make sure that:\n"
+"  - the probe (clip and plate) is connected\n"
+"  - the circuit closes: touch the plate with the tool/clip\n"
+"    and check that the indicator below turns CLOSED"
+msgstr ""
+"Prima di avviare la sonda verifica che:\n"
+"  - la sonda (clip e piastrina) sia collegata\n"
+"  - il circuito si chiuda: tocca la piastrina con la fresa/clip\n"
+"    e controlla che l'indicatore qui sotto diventi CHIUSO"
+
+msgid "Proceed"
+msgstr "Procedi"
+
+msgid "Probe state not available"
+msgstr "Stato sonda non disponibile"
+
+msgid "Check the probe manually before proceeding."
+msgstr "Controlla la sonda manualmente prima di procedere."
+
+msgid "Probe circuit: CLOSED"
+msgstr "Circuito sonda: CHIUSO"
+
+msgid ""
+"Circuit is closed now: release the contact\n"
+"before proceeding, otherwise the probe will fail."
+msgstr ""
+"Il circuito ora è chiuso: stacca il contatto\n"
+"prima di procedere, altrimenti la sonda fallirà."
+
+msgid "Probe circuit: OPEN"
+msgstr "Circuito sonda: APERTO"
+
+msgid "Contact detected: the probe works."
+msgstr "Contatto rilevato: la sonda funziona."
+
+msgid ""
+"Contact not yet detected: touch the plate\n"
+"to verify the circuit closes."
+msgstr ""
+"Contatto non ancora rilevato: tocca la piastrina\n"
+"per verificare che il circuito si chiuda."
+
+msgid "Single probe"
+msgstr "Sonda singola"
+
+msgid "Probe center"
+msgstr "Sonda centro"
+
+msgid "Autolevel scan"
+msgstr "Scansione autolevel"
+
+msgid "Tool probe calibration"
+msgstr "Calibrazione sonda utensile"
+
+msgid "Tool change probe"
+msgstr "Sonda cambio utensile"
+
+msgid "Save probe data to file"
+msgstr "Salva su file i dati della sonda"
+
+msgid "Save probe file"
+msgstr "Salva file sonda"
+
+msgid "No autolevel data to save"
+msgstr "Nessun dato di autolivellamento da salvare"
+
 #~ msgid ""
 #~ "Number of contours (Custom offset count) : indicates the number of "
 #~ "contours if custom selected. MAX:"

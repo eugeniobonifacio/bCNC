@@ -387,6 +387,7 @@ class Application(Tk, Sender):
         self.bind("<<AutolevelClear>>", self.autolevel.clear)
         self.bind("<<AutolevelScan>>", self.autolevel.scan)
         self.bind("<<AutolevelScanMargins>>", self.autolevel.scanMargins)
+        self.bind("<<AutolevelSave>>", self.saveProbeDialog)
 
         self.bind("<<CameraOn>>", self.canvas.cameraOn)
         self.bind("<<CameraOff>>", self.canvas.cameraOff)
@@ -1998,6 +1999,41 @@ class Application(Tk, Sender):
         return "break"
 
     # -----------------------------------------------------------------------
+    # save probe dialog
+    # -----------------------------------------------------------------------
+    def saveProbeDialog(self, event=None):
+        if self.running:
+            return
+        if self.gcode.probe.isEmpty():
+            messagebox.showinfo(
+                _("Save probe file"),
+                _("No autolevel data to save"),
+                parent=self,
+            )
+            return "break"
+        if self.gcode.probe.filename:
+            initialfile = self.gcode.probe.filename
+        else:
+            fn, ext = os.path.splitext(Utils.getUtf("File", "file"))
+            initialfile = os.path.join(
+                Utils.getUtf("File", "dir"), fn + ".probe")
+        filename = bFileDialog.asksaveasfilename(
+            master=self,
+            title=_("Save probe file"),
+            initialfile=initialfile,
+            filetypes=[
+                (_("Probe"), ("*.probe", "*.xyz")),
+                ("STL", "*.stl"),
+                (_("All"), "*"),
+            ],
+        )
+        if filename:
+            if not os.path.splitext(filename)[1]:
+                filename += ".probe"
+            self.save(filename)
+        return "break"
+
+    # -----------------------------------------------------------------------
     def fileModified(self):
         if self.gcode.isModified():
             ans = messagebox.askquestion(
@@ -2022,7 +2058,7 @@ class Application(Tk, Sender):
                 return True
             if ans == messagebox.YES or ans is True:
                 if self.gcode.probe.filename == "":
-                    self.saveDialog()
+                    self.saveProbeDialog()
                 else:
                     self.gcode.probe.save()
         return False
