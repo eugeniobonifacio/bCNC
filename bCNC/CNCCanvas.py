@@ -191,6 +191,7 @@ openglFolder = f"{Utils.prgpath}{os.sep}opengl{os.sep}v120{os.sep}"
 
 # Smallest on-screen width of the tool cone [pixels]
 GANTRY_MIN_PX = 16
+GANTRY_CROSS = 8  # crosshair arm length beyond the tool circle [px]
 
 # Simulator variables
 HEIGHTMAP_RES = 1024
@@ -655,6 +656,8 @@ class CNCCanvas(GLCanvas):
         
         # Create a Vertex Buffer Object (VBO)
         self.gantryLinesVBO = glGenBuffers(1)
+        # Crosshair at the tool center, rebuilt every frame (pixel sized arms)
+        self.gantryCrossVBO = glGenBuffers(1)
 
         # ----- SELECTION RECT PROGRAM ------
         # Program to draw the selection rectangle
@@ -3358,6 +3361,20 @@ class CNCCanvas(GLCanvas):
             glHint(GL_LINE_SMOOTH_HINT, GL_NICEST)
             size = glGetBufferParameteriv(GL_ARRAY_BUFFER, GL_BUFFER_SIZE) // 4
             glDrawArrays(GL_LINES, 0, size // PARAMETERS_PER_VERTEX)
+
+            # Crosshair through the tool center, GANTRY_CROSS px beyond the
+            # circle, to locate the tool precisely in the X-Y view
+            arm = diameter / 2. + GANTRY_CROSS / max(self.zoom, 1e-9)
+            crossVertices = numpy.array([
+                -arm, 0, 0, arm, 0, 0,
+                0, -arm, 0, 0, arm, 0,
+            ], dtype=numpy.float32)
+            glBindBuffer(GL_ARRAY_BUFFER, self.gantryCrossVBO)
+            glBufferData(GL_ARRAY_BUFFER, crossVertices.nbytes, crossVertices, GL_DYNAMIC_DRAW)
+            glVertexAttribPointer(glGetAttribLocation(self.gantryLinesProgram, "xyz"), 3, GL_FLOAT, GL_FALSE, PARAMETERS_PER_VERTEX*4, None)
+            glEnableVertexAttribArray(glGetAttribLocation(self.gantryLinesProgram, "xyz"))
+            glUniform1f(diameter_loc, 1.0)
+            glDrawArrays(GL_LINES, 0, 4)
             glBindBuffer(GL_ARRAY_BUFFER, 0)
 
 
