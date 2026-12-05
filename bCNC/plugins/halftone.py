@@ -140,11 +140,11 @@ class Tool(Plugin):
             )
             return
 
-        if dMax < 1:
+        if dMax < 0.1:
             app.setStatus(_("Halftone abort: Maximum diameter too small"))
             return
 
-        if cellSize < 1:
+        if cellSize < 0.1:
             app.setStatus(_("Halftone abort: Cell size too small"))
             return
 
