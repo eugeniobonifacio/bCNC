@@ -50,8 +50,8 @@ RX_BUFFER_SIZE = 128
 SERIAL_LOG = os.path.expanduser("~/.bCNC-serial.log")
 WD_PERIOD = 1.0  # s, how often the watchdog checks
 WD_NO_RX = 3.0  # s without any data from the controller
-WD_IDLE_PENDING = 2.0  # s Idle while still waiting for "ok"
-WD_SIO_WAIT = 15.0  # s stuck waiting for Idle
+WD_IDLE_PENDING = 5.0  # s Idle while still waiting for "ok"
+WD_SIO_WAIT = 5.0  # s Idle while still waiting for Idle (%wait)
 WD_QUEUE_STUCK = 5.0  # s with queued commands but nothing sent
 
 slog = logging.getLogger("bCNC.serial")
@@ -729,15 +729,20 @@ class Sender:
     # Report stalls of the serial I/O (logged to SERIAL_LOG and the terminal)
     # ----------------------------------------------------------------------
     def _sioWatchdog(self, t, tool, cline, sline, tosend, wd_active,
-                     last_rx, last_tx, last_ack, idle_since, wait_since):
+                     last_rx, last_tx, last_ack, idle_since, wait_since,
+                     queue_since):
         state = str(CNC.vars.get("state", "")).split(":")[0]
         # During a manual tool change the program is held on purpose
         held = tool.active
+        # GRBL answers nothing, not even status reports, until homing ends:
+        # its last state (often Idle) is stale meanwhile
+        homing = any(x.lstrip().upper().startswith("$H") for x in sline)
+        stuck = t - max(queue_since, last_tx)
         checks = {
-            "no_rx": (t - last_rx > WD_NO_RX,
+            "no_rx": (not homing and t - last_rx > WD_NO_RX,
                       f"no data from controller for {t - last_rx:.1f}s"),
             "idle_pending": (
-                not held
+                not held and not homing
                 and state == "Idle" and cline
                 and t - idle_since > WD_IDLE_PENDING
                 and t - last_ack > WD_IDLE_PENDING,
@@ -750,16 +755,20 @@ class Sender:
                 and t - last_ack > WD_IDLE_PENDING
                 and state == "Idle",
                 "send blocked: RX buffer counted as full while Idle"),
-            "sio_wait": (self.sio_wait and t - wait_since > WD_SIO_WAIT,
-                         f"waiting for Idle for {t - wait_since:.0f}s"),
+            # %wait while the machine moves is normal (slow probing...):
+            # report only a controller already Idle that is still waited for
+            "sio_wait": (self.sio_wait and state == "Idle"
+                         and t - wait_since > WD_SIO_WAIT,
+                         f"controller Idle but still waiting for Idle "
+                         f"for {t - wait_since:.0f}s"),
             "queue_stuck": (
                 not held
                 and (tosend is not None or self.queue.qsize() > 0)
                 and not self._pause
                 and not self.sio_wait
                 and (not self.running or state == "Idle")
-                and t - last_tx > WD_QUEUE_STUCK,
-                f"commands queued but nothing sent for {t - last_tx:.0f}s"),
+                and stuck > WD_QUEUE_STUCK,
+                f"commands queued but nothing sent for {stuck:.0f}s"),
         }
         for key, (bad, msg) in checks.items():
             if bad and key not in wd_active:
@@ -852,6 +861,7 @@ class Sender:
         tool = ToolChange(self)
         # watchdog bookkeeping
         twd = last_rx = last_tx = last_ack = idle_since = wait_since = tr
+        queue_since = tr  # since when commands are waiting to be sent
         wd_active = set()  # warnings already reported (avoid spamming)
 
         while self.thread:
@@ -1020,11 +1030,13 @@ class Sender:
                     state = str(CNC.vars.get("state", "")).split(":")[0]
                     if state != "Idle" or not cline:
                         idle_since = t
-                    if not self.sio_wait:
+                    if not self.sio_wait or state != "Idle":
                         wait_since = t
+                    if tosend is None and self.queue.qsize() == 0:
+                        queue_since = t
                     self._sioWatchdog(t, tool, cline, sline, tosend, wd_active,
                                       last_rx, last_tx, last_ack,
-                                      idle_since, wait_since)
+                                      idle_since, wait_since, queue_since)
             except Exception as e:
                 slog.error("serialIO exception: %s\n%s", e,
                            traceback.format_exc())

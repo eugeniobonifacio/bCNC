@@ -31,6 +31,21 @@ class WatchdogTest(SimulatorTestCase):
                            in self.s.errors, 3 * Sender.WD_PERIOD),
             f"no recovery report: {self.watchdog()}")
 
+    def test_silent_during_homing(self):
+        # GRBL answers nothing, not even "?", until homing ends
+        self.connect()
+        os.killpg(self.sim.pid, signal.SIGSTOP)
+        try:
+            self.s.sendGCode("$H")
+            self.s.waitFor(lambda: False,
+                           Sender.WD_IDLE_PENDING + 2 * Sender.WD_PERIOD)
+            self.assertEqual(self.watchdog(), [])
+        finally:
+            os.killpg(self.sim.pid, signal.SIGCONT)
+        self.assertTrue(self.s.waitFor(lambda: self.s.oks or self.s.received,
+                                       5))
+        self.assertEqual(self.watchdog(), [])
+
     def test_run_without_reports(self):
         self.connect()
         self.s.runLines([f"G1 X{i} Y{i} F3000" for i in range(1, 30)])
