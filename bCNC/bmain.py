@@ -612,6 +612,9 @@ class Application(Tk, Sender):
             return
 
         self.canvas.cameraOff()
+        if getattr(self, "_monitorAfter", None):
+            self.after_cancel(self._monitorAfter)
+            self._monitorAfter = None
         Sender.quit(self)
         self.saveConfig()
         self.destroy()
@@ -2542,7 +2545,7 @@ class Application(Tk, Sender):
         except Exception:
             typ, val, tb = sys.exc_info()
             traceback.print_exception(typ, val, tb)
-        self.after(MONITOR_AFTER, self.monitorSerial)
+        self._monitorAfter = self.after(MONITOR_AFTER, self.monitorSerial)
 
     # -----------------------------------------------------------------------
     def get(self, section, item):

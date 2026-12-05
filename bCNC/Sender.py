@@ -4,6 +4,9 @@
 #  Email: vvlachoudis@gmail.com
 #   Date: 17-Jun-2015
 
+import collections
+import logging
+import logging.handlers
 import os
 import re
 import sys
@@ -40,6 +43,28 @@ SERIAL_POLL = 0.125  # s
 SERIAL_TIMEOUT = 0.10  # s
 G_POLL = 10  # s
 RX_BUFFER_SIZE = 128
+
+# ----------------------------------------------------------------------
+# Serial diagnostics: log file + watchdog thresholds
+# ----------------------------------------------------------------------
+SERIAL_LOG = os.path.expanduser("~/.bCNC-serial.log")
+WD_PERIOD = 1.0  # s, how often the watchdog checks
+WD_NO_RX = 3.0  # s without any data from the controller
+WD_IDLE_PENDING = 2.0  # s Idle while still waiting for "ok"
+WD_SIO_WAIT = 15.0  # s stuck waiting for Idle
+WD_QUEUE_STUCK = 5.0  # s with queued commands but nothing sent
+
+slog = logging.getLogger("bCNC.serial")
+slog.setLevel(logging.DEBUG)
+slog.propagate = False
+try:
+    _h = logging.handlers.RotatingFileHandler(
+        SERIAL_LOG, maxBytes=2_000_000, backupCount=3)
+    _h.setFormatter(logging.Formatter(
+        "%(asctime)s %(levelname)-7s [%(threadName)s] %(message)s"))
+    slog.addHandler(_h)
+except OSError:
+    pass
 
 GPAT = re.compile(r"[A-Za-z]\s*[-+]?\d+.*")
 FEEDPAT = re.compile(r"^(.*)[fF](\d+\.?\d+)(.*)$")
@@ -472,6 +497,9 @@ class Sender:
     def close(self):
         if self.serial is None:
             return
+        slog.info("close() called from %s:\n%s",
+                  threading.current_thread().name,
+                  "".join(traceback.format_stack(limit=6)[:-1]))
         try:
             self.stopRun()
         except Exception:
@@ -698,6 +726,52 @@ class Sender:
             self._jobDonePending = True
 
     # ----------------------------------------------------------------------
+    # Report stalls of the serial I/O (logged to SERIAL_LOG and the terminal)
+    # ----------------------------------------------------------------------
+    def _sioWatchdog(self, t, tool, cline, sline, tosend, wd_active,
+                     last_rx, last_tx, last_ack, idle_since, wait_since):
+        state = str(CNC.vars.get("state", "")).split(":")[0]
+        # During a manual tool change the program is held on purpose
+        held = tool.active
+        checks = {
+            "no_rx": (t - last_rx > WD_NO_RX,
+                      f"no data from controller for {t - last_rx:.1f}s"),
+            "idle_pending": (
+                not held
+                and state == "Idle" and cline
+                and t - idle_since > WD_IDLE_PENDING
+                and t - last_ack > WD_IDLE_PENDING,
+                f"controller Idle but {len(cline)} command(s) still "
+                "waiting for 'ok' (ok lost -> buffer desync)"),
+            "buffer_full": (
+                not held
+                and tosend is not None
+                and sum(cline) + len(tosend) >= RX_BUFFER_SIZE
+                and t - last_ack > WD_IDLE_PENDING
+                and state == "Idle",
+                "send blocked: RX buffer counted as full while Idle"),
+            "sio_wait": (self.sio_wait and t - wait_since > WD_SIO_WAIT,
+                         f"waiting for Idle for {t - wait_since:.0f}s"),
+            "queue_stuck": (
+                not held
+                and (tosend is not None or self.queue.qsize() > 0)
+                and not self._pause
+                and not self.sio_wait
+                and (not self.running or state == "Idle")
+                and t - last_tx > WD_QUEUE_STUCK,
+                f"commands queued but nothing sent for {t - last_tx:.0f}s"),
+        }
+        for key, (bad, msg) in checks.items():
+            if bad and key not in wd_active:
+                wd_active.add(key)
+                self._sioWarn(msg, cline, sline, tosend)
+            elif not bad and key in wd_active:
+                wd_active.discard(key)
+                slog.info("WATCHDOG: recovered from %s", key)
+                self.log.put((Sender.MSG_ERROR,
+                              f"WATCHDOG: recovered ({key})"))
+
+    # ----------------------------------------------------------------------
     # Parse one line received from the controller
     # ----------------------------------------------------------------------
     def parseReceived(self, line, cline, sline):
@@ -715,6 +789,59 @@ class Sender:
     # thread performing I/O on serial line
     # ----------------------------------------------------------------------
     def serialIO(self):
+        slog.info("serialIO thread started (port=%s)",
+                  getattr(self.serial, "port", "?"))
+        self._sio_history = collections.deque(maxlen=80)
+        reason = "returned"
+        try:
+            self._serialIO()
+            if self.thread is None:
+                reason = "normal stop (close)"
+        except Exception:
+            reason = "EXCEPTION"
+            tb = traceback.format_exc()
+            slog.error("serialIO crashed:\n%s", tb)
+            self.log.put((Sender.MSG_ERROR, "*** serialIO thread crashed ***"))
+            for s in tb.splitlines():
+                self.log.put((Sender.MSG_ERROR, s))
+        finally:
+            slog.warning("serialIO thread exited: %s", reason)
+            self._sioDumpHistory("thread exit")
+            if reason != "normal stop (close)":
+                self.log.put((Sender.MSG_ERROR,
+                              f"*** serialIO thread exited: {reason} "
+                              f"(see {SERIAL_LOG}) ***"))
+
+    # ----------------------------------------------------------------------
+    def _sioHist(self, direction, data):
+        now = time.time()
+        self._sio_history.append(
+            (time.strftime("%H:%M:%S", time.localtime(now))
+             + f".{int(now * 1000) % 1000:03d}",
+             direction, data.rstrip()))
+
+    # ----------------------------------------------------------------------
+    def _sioDumpHistory(self, why):
+        hist = getattr(self, "_sio_history", None)
+        if not hist:
+            return
+        slog.info("--- last %d RX/TX lines (%s) ---\n%s", len(hist), why,
+                  "\n".join(f"{t} {d} {l}" for t, d, l in hist))
+
+    # ----------------------------------------------------------------------
+    def _sioWarn(self, msg, cline, sline, tosend):
+        state = (f"state={CNC.vars.get('state')!r} cline={len(cline)} "
+                 f"sum={sum(cline)}/{RX_BUFFER_SIZE} queue={self.queue.qsize()} "
+                 f"tosend={tosend!r} sio_wait={self.sio_wait} "
+                 f"sio_status={self.sio_status} pause={self._pause} "
+                 f"running={self.running} pending={sline[:3]!r}")
+        slog.warning("WATCHDOG: %s | %s", msg, state)
+        self._sioDumpHistory(msg)
+        self.log.put((Sender.MSG_ERROR, f"WATCHDOG: {msg}"))
+        self.log.put((Sender.MSG_ERROR, "  " + state))
+
+    # ----------------------------------------------------------------------
+    def _serialIO(self):
         # wait for commands to complete (status change to Idle)
         self.sio_wait = False
         self.sio_status = False  # waiting for status <...> report
@@ -723,6 +850,9 @@ class Sender:
         tosend = None  # next string to send
         tr = tg = time.time()  # last time a ? or $G was send to grbl
         tool = ToolChange(self)
+        # watchdog bookkeeping
+        twd = last_rx = last_tx = last_ack = idle_since = wait_since = tr
+        wd_active = set()  # warnings already reported (avoid spamming)
 
         while self.thread:
             t = time.time()
@@ -836,7 +966,14 @@ class Sender:
                 if self.serial.inWaiting() or tosend is None:
                     line = str(self.serial.readline().decode("ascii", "ignore")).strip()
 
+                    if line:
+                        last_rx = t
+                        if line[0] != "<":  # status reports are too frequent
+                            self._sioHist("RX", line)
+                    ncline = len(cline)
                     self.parseReceived(line, cline, sline)
+                    if len(cline) != ncline:
+                        last_ack = t
 
                 # Received external message to stop
                 if self._stop:
@@ -862,6 +999,8 @@ class Sender:
                         tosend = tosend.lower()
 
                     self.serial_write(tosend)
+                    self._sioHist("TX", tosend)
+                    last_tx = t
                     self.trackModes(tosend)
 
                     self.log.put((Sender.MSG_BUFFER, tosend))
@@ -874,7 +1013,21 @@ class Sender:
                     if not self.running and t - tg > G_POLL:
                         self.mcontrol.viewState()
                         tg = t
+
+                # ---- watchdog ----
+                if t - twd > WD_PERIOD:
+                    twd = t
+                    state = str(CNC.vars.get("state", "")).split(":")[0]
+                    if state != "Idle" or not cline:
+                        idle_since = t
+                    if not self.sio_wait:
+                        wait_since = t
+                    self._sioWatchdog(t, tool, cline, sline, tosend, wd_active,
+                                      last_rx, last_tx, last_ack,
+                                      idle_since, wait_since)
             except Exception as e:
+                slog.error("serialIO exception: %s\n%s", e,
+                           traceback.format_exc())
                 self.log.put((Sender.MSG_RECEIVE, str(e)))
                 # Tear down only on serial death (SerialException is an OSError)
                 # or if the port was already closed from another thread.
