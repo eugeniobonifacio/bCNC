@@ -662,11 +662,31 @@ class TabRibbonFrame(Frame):
             compound=LEFT,
             value=page.name,
             variable=self.activePage,
-            command=self.changePage,
+            command=self._tabClicked,
         )
         tkExtra.Balloon.set(page._tab, page.__doc__)
 
         page._tab.pack(side=side, fill=Y, padx=5)
+
+        # Keep the ribbon as tall as the tallest page's ribbon. Otherwise
+        # switching tabs resizes everything below it, e.g. the OpenGL
+        # canvas, which then blinks with a full redraw.
+        self.update_idletasks()
+        height = max([f.winfo_reqheight() for f, _ in page.ribbons]
+                     + [self._ribbonFrame.cget("height")])
+        self._ribbonFrame.config(height=height)
+        self._ribbonFrame.pack_propagate(False)
+
+    # ----------------------------------------------------------------------
+    # Tab clicked by the user: change page, or if the clicked tab is
+    # already the active one, generate <<PageReselect>>
+    # ----------------------------------------------------------------------
+    def _tabClicked(self):
+        if self.oldActive is not None and \
+                self.activePage.get() == self.oldActive.name:
+            self.event_generate("<<PageReselect>>")
+        else:
+            self.changePage()
 
     # ----------------------------------------------------------------------
     # Unpack the old page

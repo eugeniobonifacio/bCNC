@@ -90,7 +90,9 @@ VIEW_YZ = 2
 VIEW_ISO1 = 3
 VIEW_ISO2 = 4
 VIEW_ISO3 = 5
-VIEWS = ["X-Y", "X-Z", "Y-Z", "ISO1", "ISO2", "ISO3"]
+VIEW_ISO4 = 6
+VIEW_FRONT = 7
+VIEWS = ["X-Y", "X-Z", "Y-Z", "ISO1", "ISO2", "ISO3", "ISO4", "Front"]
 
 DRAW_TIME = 5  # Maximum draw time permitted
 
@@ -321,7 +323,7 @@ class CNCCanvas(GLCanvas):
         self.probeMapHeightScale = 1
 
         self.camera = Camera.Camera("aligncam")
-        self.cameraAnchor = CENTER  # Camera anchor location "" for gantry
+        self.cameraAnchor = CENTER  # Camera anchor location, NONE for gantry
         self.cameraRotation = 0.0  # camera Z angle
         self.cameraXCenter = 0.0  # camera X center offset
         self.cameraYCenter = 0.0  # camera Y center offset
@@ -332,8 +334,7 @@ class CNCCanvas(GLCanvas):
         self.cameraDy = 0
         self.cameraZ = None  # if None it will not make any Z movement for the camera
         self.cameraSwitch = False  # Look at spindle(False) or camera(True)
-        self.cameraLocation = vec2(0., 0.)
-        self._cameraAfter = None  # Camera anchor location "" for gantry
+        self._cameraAfter = None  # Pending cameraRefresh timer
         self._showCamera = False
 
         self.highlightRuler = False
@@ -531,6 +532,13 @@ class CNCCanvas(GLCanvas):
         return id
 
     def initGL(self):
+        # Let the tool path shader set gl_PointSize (vertex dots).
+        # Desktop GL needs this; GLES has it always on and rejects the enum
+        try:
+            glEnable(GL_PROGRAM_POINT_SIZE)
+        except Exception:
+            pass
+
         if self.mode == CNCCanvas.MODE_CNC:
             self.initGL_cnc()
         elif self.mode == CNCCanvas.MODE_SIM:
@@ -1706,9 +1714,7 @@ class CNCCanvas(GLCanvas):
         
         self._x = event.x
         self._y = event.y
-        
-        self.cameraPosition()
-        
+
         self.queueDraw()
     
     def projectPoint(self, point : vec3, planePoint : vec3, planeNormal : vec3) -> vec3:
@@ -2161,7 +2167,6 @@ class CNCCanvas(GLCanvas):
         height = self.winfo_height()
         
         self.updateProjection(width, height)
-        self.cameraPosition()
         self.queueDraw()
 
     def blue2red(self, v: float, vmin: float, vmax: float) -> vec3:
@@ -2206,9 +2211,7 @@ class CNCCanvas(GLCanvas):
         pointTo = MVPinv * vec4(2 * (deltaX - width / 2.0) / width, 2 * (height / 2.0 - deltaY) / height, 0, 1) # Screen (deltaX, deltaY)
 
         self.MVMatrix = translate(self.MVMatrix, vec3((pointTo - pointFrom).x, (pointTo - pointFrom).y, (pointTo - pointFrom).z)) # type: ignore
-        
-        self.cameraPosition()
-        
+
         self.queueDraw()
     # ----------------------------------------------------------------------
     def midRelease(self, event):
@@ -2395,8 +2398,6 @@ class CNCCanvas(GLCanvas):
         self.zoom *= zoom
         
         self.updateProjection(width, height)
-        
-        self.cameraPosition()
 
         self.queueDraw()
 
@@ -2443,7 +2444,6 @@ class CNCCanvas(GLCanvas):
         
         self.updateProjection(width, height)
 
-        self.cameraPosition()
         self.queueDraw()
 
     # ----------------------------------------------------------------------
@@ -2511,9 +2511,6 @@ class CNCCanvas(GLCanvas):
     # ----------------------------------------------------------------------
     def gantry(self, wx, wy, wz, mx, my, mz):
         self.updateGantry(wx, wy, wz)
-        if self._showCamera and self.cameraAnchor == NONE:
-            self.cameraPosition()
-
         dx = wx - mx
         dy = wy - my
         dz = wz - mz
@@ -2748,6 +2745,7 @@ class CNCCanvas(GLCanvas):
             self.after_cancel(self._cameraAfter)
             self._cameraAfter = None
         self.camera.stop()
+        self.queueDraw()
 
     # -----------------------------------------------------------------------
     def cameraUpdate(self):
@@ -2757,7 +2755,6 @@ class CNCCanvas(GLCanvas):
             self.after_cancel(self._cameraAfter)
             self._cameraAfter = None
         self.cameraRefresh()
-        self.cameraPosition()
 
     # -----------------------------------------------------------------------
     def cameraRefresh(self):
@@ -2769,11 +2766,6 @@ class CNCCanvas(GLCanvas):
         self.camera.ycenter = self.cameraYCenter
         if self.cameraEdge:
             self.camera.canny(50, 200)
-
-        if not self._showCamera:
-            self._showCamera = True
-        
-        self.cameraPosition()
 
         image = None
         try:
@@ -2791,9 +2783,11 @@ class CNCCanvas(GLCanvas):
             image = None  # keep last good frame; refresh loop continues below
         if image is not None:
             self.cameraImage = image
+            self._showCamera = True  # only once a frame is on the GPU
             self.queueDraw()
 
-        self._cameraAfter = self.after(100, self.cameraRefresh)
+        # Poll a bit slower than the camera (30fps) so read() rarely blocks
+        self._cameraAfter = self.after(50, self.cameraRefresh)
 
     # -----------------------------------------------------------------------
     def cameraFreeze(self, freeze):
@@ -2807,45 +2801,6 @@ class CNCCanvas(GLCanvas):
         except Exception:
             self._count = 1
         self.camera.save("camera%02d.png" % (self._count))
-
-    # ----------------------------------------------------------------------
-    # Reposition camera and crosshair
-    # ----------------------------------------------------------------------
-    def cameraPosition(self):
-        if not self._showCamera:
-            return
-        
-        w = self.winfo_width()
-        h = self.winfo_height()
-        hc, wc = self.camera.image.shape[:2]
-        zoomx = self.PMatrix[0][0]
-        zoomy = self.PMatrix[1][1]
-        wc *= 0.5 / self.cameraScale * zoomx * w / 2.
-        hc *= 0.5 / self.cameraScale * zoomy * h / 2.
-        x = w / 2  # everything on center
-        y = h / 2
-
-        if self.cameraAnchor == NONE: # Center on Gantry
-            dx = dy = 0
-            if not self.cameraSwitch:
-                dx = self.cameraDx
-                dy = self.cameraDy
-
-            x, y = self.world2Canvas(vec3(self._gantryLocation) + vec3(dx, dy, 0))
-            
-        else:
-            if self.cameraAnchor != CENTER:
-                if N in self.cameraAnchor:
-                    y = hc
-                elif S in self.cameraAnchor:
-                    y = h - hc
-                if W in self.cameraAnchor:
-                    x = wc
-                elif E in self.cameraAnchor:
-                    x = w - wc
-        
-        self.cameraLocation = vec2(x, y)
-
 
     # ----------------------------------------------------------------------
     # Parse and draw the file from the editor to g-code commands
@@ -3021,6 +2976,53 @@ class CNCCanvas(GLCanvas):
 
         glBindBuffer(GL_ARRAY_BUFFER, 0)
 
+    def setCameraUniforms(self, program):
+        """Uniforms shared by the camera image and crosshair shaders.
+
+        Gantry: the image lies on the table (Z=0) under the camera and is
+        projected with the scene, so it follows any view.
+        Anchored: screen overlay, scaled with the zoom but never below the
+        camera's own resolution.
+        """
+        def loc(name):
+            return glGetUniformLocation(program=program, name=name)
+
+        w = self.winfo_width()
+        h = self.winfo_height()
+        hc, wc = self.cameraImage.shape[:2]
+        world = self.cameraAnchor == NONE
+
+        center = vec3(0.)
+        location = vec2(w / 2., h / 2.)
+        k = max(1.0, self.cameraScale / max(self.zoom, 1e-9))
+        if world:
+            center = vec3(self._gantryLocation.x, self._gantryLocation.y, 0.)
+            if not self.cameraSwitch:
+                center += vec3(self.cameraDx, self.cameraDy, 0.)
+        elif self.cameraAnchor != CENTER:
+            # Half size of the overlay in canvas pixels
+            k2 = 0.5 / self.cameraScale * self.zoom * k
+            if N in self.cameraAnchor:
+                location.y = hc * k2
+            elif S in self.cameraAnchor:
+                location.y = h - hc * k2
+            if W in self.cameraAnchor:
+                location.x = wc * k2
+            elif E in self.cameraAnchor:
+                location.x = w - wc * k2
+
+        MVP = self.PMatrix * self.MVMatrix
+        glUniformMatrix4fv(loc("MVP"), 1, False, value_ptr(MVP))
+        glUniform1f(loc("worldSpace"), 1. if world else 0.)
+        glUniform3fv(loc("center"), 1, value_ptr(center))
+        glUniform2fv(loc("location"), 1, value_ptr(location))
+        glUniform2f(loc("pxScale"), self.PMatrix[0][0] * k, self.PMatrix[1][1] * k)
+        glUniform1f(loc("width"), wc)
+        glUniform1f(loc("height"), hc)
+        glUniform1f(loc("canvasWidth"), w)
+        glUniform1f(loc("canvasHeight"), h)
+        glUniform1f(loc("cameraScale"), self.cameraScale)
+
     def drawCamera(self):
         glDisable(GL_CULL_FACE)
         glUseProgram(self.ImageProgram)
@@ -3029,38 +3031,12 @@ class CNCCanvas(GLCanvas):
         glVertexAttribPointer(glGetAttribLocation(self.ImageProgram, "index"), 1, GL_FLOAT, GL_FALSE, PARAMETERS_PER_VERTEX*4, None)
         glEnableVertexAttribArray(glGetAttribLocation(self.ImageProgram, "index"))
 
-        MVP = self.PMatrix * self.MVMatrix
-        mv_loc = glGetUniformLocation(program=self.ImageProgram, name="MVP")
-        glUniformMatrix4fv(mv_loc, 1, False, value_ptr(MVP))
-
-        location_loc = glGetUniformLocation(program=self.ImageProgram, name="location")
-        glUniform2fv(location_loc, 1, value_ptr(self.cameraLocation))
+        self.setCameraUniforms(self.ImageProgram)
 
         # Set the uniform variable 'ourTexture' to texture unit 0
         glActiveTexture(GL_TEXTURE0)
         glBindTexture(GL_TEXTURE_2D, self.cameraTexture)
         glUniform1i(glGetUniformLocation(self.ImageProgram, "ourTexture"), 0)
-
-        width_loc = glGetUniformLocation(program=self.ImageProgram, name="width")
-        glUniform1f(width_loc, len(self.cameraImage[0]))
-
-        height_loc = glGetUniformLocation(program=self.ImageProgram, name="height")
-        glUniform1f(height_loc, len(self.cameraImage))
-
-        canvasWidth_loc = glGetUniformLocation(program=self.ImageProgram, name="canvasWidth")
-        glUniform1f(canvasWidth_loc, self.winfo_width())
-
-        canvasHeight_loc = glGetUniformLocation(program=self.ImageProgram, name="canvasHeight")
-        glUniform1f(canvasHeight_loc, self.winfo_height())
-
-        # We get the zoom from the projection matrix
-        zoomx = self.PMatrix[0][0]
-        zoomy = self.PMatrix[1][1]
-        zoom_loc = glGetUniformLocation(program=self.ImageProgram, name="zoom")
-        glUniform2f(zoom_loc, zoomx, zoomy)
-        
-        cameraScale_loc = glGetUniformLocation(program=self.ImageProgram, name="cameraScale")
-        glUniform1f(cameraScale_loc, self.cameraScale)
 
         glDrawArrays(GL_TRIANGLES, 0, 6)
 
@@ -3073,36 +3049,10 @@ class CNCCanvas(GLCanvas):
         glVertexAttribPointer(glGetAttribLocation(self.CrossHairProgram, "index"), 1, GL_FLOAT, GL_FALSE, PARAMETERS_PER_VERTEX*4, None)
         glEnableVertexAttribArray(glGetAttribLocation(self.CrossHairProgram, "index"))
 
-        MVP = self.PMatrix * self.MVMatrix
-        mv_loc = glGetUniformLocation(program=self.CrossHairProgram, name="MVP")
-        glUniformMatrix4fv(mv_loc, 1, False, value_ptr(MVP))
-
-        location_loc = glGetUniformLocation(program=self.CrossHairProgram, name="location")
-        glUniform2fv(location_loc, 1, value_ptr(self.cameraLocation))
-
-        width_loc = glGetUniformLocation(program=self.CrossHairProgram, name="width")
-        glUniform1f(width_loc, len(self.cameraImage[0]))
-
-        height_loc = glGetUniformLocation(program=self.CrossHairProgram, name="height")
-        glUniform1f(height_loc, len(self.cameraImage))
-
-        canvasWidth_loc = glGetUniformLocation(program=self.CrossHairProgram, name="canvasWidth")
-        glUniform1f(canvasWidth_loc, self.winfo_width())
-
-        canvasHeight_loc = glGetUniformLocation(program=self.CrossHairProgram, name="canvasHeight")
-        glUniform1f(canvasHeight_loc, self.winfo_height())
+        self.setCameraUniforms(self.CrossHairProgram)
 
         R_loc = glGetUniformLocation(program=self.CrossHairProgram, name="R")
         glUniform1f(R_loc, self.cameraR)
-
-        # We get the zoom from the projection matrix
-        zoomx = self.PMatrix[0][0]
-        zoomy = self.PMatrix[1][1]
-        zoom_loc = glGetUniformLocation(program=self.CrossHairProgram, name="zoom")
-        glUniform2f(zoom_loc, zoomx, zoomy)
-
-        cameraScale_loc = glGetUniformLocation(program=self.CrossHairProgram, name="cameraScale")
-        glUniform1f(cameraScale_loc, self.cameraScale)
 
         color_loc = glGetUniformLocation(program=self.CrossHairProgram, name="color")
         glUniform3fv(color_loc, 1, value_ptr(vec3(self.rgb8(CAMERA_COLOR))))
@@ -3260,10 +3210,18 @@ class CNCCanvas(GLCanvas):
 
         glUniform1f(glGetUniformLocation(self.toolPathProgram, "showPaths"), 1.0 if self.draw_paths else 0.0)
         glUniform1f(glGetUniformLocation(self.toolPathProgram, "showRapids"), 1.0 if self.draw_rapid else 0.0)
+        glUniform1f(glGetUniformLocation(self.toolPathProgram, "pointSize"), float(lineWidth))
 
         glLineWidth(lineWidth)
         size = glGetBufferParameteriv(GL_ARRAY_BUFFER, GL_BUFFER_SIZE) // 4
         glDrawArrays(GL_LINES, 0, size // PARAMETERS_PER_VERTEX)
+
+        # Every vertex again as a dot of the line width. A line seen end-on
+        # (a drill plunge from the top) rasterizes to nothing, its dot stays
+        pointPass_loc = glGetUniformLocation(self.toolPathProgram, "pointPass")
+        glUniform1f(pointPass_loc, 1.0)
+        glDrawArrays(GL_POINTS, 0, size // PARAMETERS_PER_VERTEX)
+        glUniform1f(pointPass_loc, 0.0)
         glBindBuffer(GL_ARRAY_BUFFER, 0)
     
     def gantryDiameter(self):
@@ -5176,7 +5134,19 @@ class CanvasFrame(Frame):
                 vec3(-1, 1, 1),
                 vec3(0, 0, 0),
                 vec3(0, 0, 1))
-        
+        elif view == VIEW_ISO4:
+            self.canvas.MVMatrix = lookAt(
+                vec3(1, 1, 1),
+                vec3(0, 0, 0),
+                vec3(0, 0, 1))
+        elif view == VIEW_FRONT:
+            # Low tilted front view (~27 deg above the table),
+            # makes Z depths more readable than isometric
+            self.canvas.MVMatrix = lookAt(
+                vec3(0, -2, 1),
+                vec3(0, 0, 0),
+                vec3(0, 0, 1))
+
         #self.event_generate("<<ViewChange>>")
         self.canvas.fit2Screen()
 
@@ -5203,6 +5173,14 @@ class CanvasFrame(Frame):
     # ----------------------------------------------------------------------
     def viewISO3(self, event=None):
         self.view.set(VIEWS[VIEW_ISO3])
+
+    # ----------------------------------------------------------------------
+    def viewISO4(self, event=None):
+        self.view.set(VIEWS[VIEW_ISO4])
+
+    # ----------------------------------------------------------------------
+    def viewFront(self, event=None):
+        self.view.set(VIEWS[VIEW_FRONT])
 
     # ----------------------------------------------------------------------
     def toggleDrawFlag(self):

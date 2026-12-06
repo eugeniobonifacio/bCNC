@@ -1,6 +1,8 @@
 """DXF drawings: layers become blocks, POINT entities become drill blocks."""
 
 import math
+import re
+import unicodedata
 
 import Utils
 from bpath import Path
@@ -31,7 +33,8 @@ class DxfFormat(FileFormat):
                 entities = dxf.entities(name)
                 if not entities:
                     continue
-                self.loadPoints(gcode, entities, name, enable, layer.color())
+                self.loadPoints(gcode, dxf, entities, name, enable,
+                                layer.color(), units)
                 path = Path(name)
                 path.fromDxf(dxf, entities, units)
                 path.removeZeroLength()
@@ -51,28 +54,61 @@ class DxfFormat(FileFormat):
                 gcode.importPath(None, opath, None, enable)
 
     @staticmethod
-    def loadPoints(gcode, entities, name, enable, color):
-        """A drill block for each POINT entity, removed from entities."""
+    def loadPoints(gcode, dxf, entities, name, enable, color, units):
+        """One drill block of the POINT entities of a layer, one per color
+        when they differ, the points removed from entities."""
+        holes = {}  # color -> points
         for entity in [e for e in entities if e.type == "POINT"]:
             entities.remove(entity)
-            gcode.importHoles(f"{name} [P]", [entity.start()], enable,
-                              color if entity.color() is None
-                              else entity.color())
+            holes.setdefault(entity.color() or color, []).append(
+                dxf.convert(entity.start(), units))
+        for c, points in holes.items():
+            gcode.importHoles(f"{name} [P]", points, enable, c)
+
+    @staticmethod
+    def layerName(name, used):
+        """A valid R12 layer name, unique among the used ones: letters,
+        digits, $ and _ only (accents dropped, others become _), at most
+        31 characters. R12 allows - too, but LibreCAD splits layer names
+        at - into a tree of sublayers."""
+        name = unicodedata.normalize("NFKD", name)
+        name = name.encode("ascii", "ignore").decode()
+        name = re.sub(r"[^A-Za-z0-9$_]+", "_", name)[:31] or "0"
+        unique, n = name, 1
+        while unique in used:
+            n += 1
+            suffix = f"_{n}"
+            unique = name[:31 - len(suffix)] + suffix
+        return unique
 
     def save(self, gcode, filename):
+        """Lines and arcs of the G1-G3 moves in XY, a layer per block name
+        (up to the first :), frozen when all its blocks are disabled.
+        A block without moves in XY, like a drill block, gives a POINT
+        where it enters the material, and goes back to the layer it was
+        imported from (without the [P]). Empty layers are left out."""
         cnc = gcode.cnc
-        dxf = DXF(filename, "w")
-        dxf.units = DXF.INCHES if CNC.inch else DXF.MILLIMETERS
-        dxf.writeHeader()
-        for block in gcode.blocks:
-            name = block.name().split(":")[0]
+        layers = {}  # block name -> [layer name, frozen, used]
+        entities = []  # (method, args), written after the layer table
+        for bid, block in enumerate(gcode.blocks):
+            key = block.name().split(":")[0]
+            if key.endswith(" [P]"):
+                key = key[:-4]
+            if key not in layers:
+                used = {layer[0] for layer in layers.values()}
+                layers[key] = [self.layerName(key, used), True, False]
+            layer = layers[key]
+            layer[1] &= not block.enable
+            name = layer[0]
+            count = len(entities)
             for line in block:
                 cmds = CNC.parseLine(line)
                 if cmds is None:
                     continue
                 cnc.motionStart(cmds)
-                if cnc.gcmd == 1:
-                    dxf.line(cnc.x, cnc.y, cnc.xval, cnc.yval, name)
+                if cnc.gcmd == 1 and (cnc.x, cnc.y) != (cnc.xval, cnc.yval):
+                    entities.append((DXF.line, (cnc.x, cnc.y, cnc.xval,
+                                                cnc.yval, name)))
                 elif cnc.gcmd in (2, 3):
                     xc, yc = cnc.motionCenter()
                     sphi = math.atan2(cnc.y - yc, cnc.x - xc)
@@ -81,9 +117,21 @@ class DxfFormat(FileFormat):
                         ephi += 2.0 * math.pi
                     if cnc.gcmd == 2:  # DXF arcs go CCW
                         sphi, ephi = ephi, sphi
-                    dxf.arc(xc, yc, cnc.rval, math.degrees(sphi),
-                            math.degrees(ephi), name)
+                    entities.append((DXF.arc, (xc, yc, cnc.rval,
+                                               math.degrees(sphi),
+                                               math.degrees(ephi), name)))
                 cnc.motionEnd()
+            if len(entities) == count:  # nothing in XY, holes
+                entities.extend((DXF.point, (x, y, name))
+                                for x, y in gcode.plungePoints(bid))
+            layer[2] |= len(entities) > count
+
+        dxf = DXF(filename, "w")
+        dxf.units = DXF.INCHES if CNC.inch else DXF.MILLIMETERS
+        dxf.writeHeader([(name, frozen)
+                         for name, frozen, used in layers.values() if used])
+        for method, args in entities:
+            method(dxf, *args)
         dxf.writeEOF()
         dxf.close()
         return True

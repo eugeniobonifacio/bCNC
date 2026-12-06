@@ -78,7 +78,7 @@ import Ribbon
 import Pendant
 from CNCRibbon import Page
 from ControlPage import ControlPage
-from EditorPage import EditorPage
+from EditorPage import EditorFrame, EditorPage
 from FilePage import FilePage
 from ProbePage import ProbePage
 from Sender import NOT_CONNECTED, STATECOLOR, STATECOLORDEF, Sender
@@ -171,7 +171,8 @@ class Application(Tk, Sender):
 
         # --- Left side ---
         frame = Frame(self.paned)
-        self.paned.add(frame)  # , minsize=340)
+        self.paned.add(frame, width=Utils.getInt(Utils.__prg__, "sash", 340))
+        self.leftPane = frame
 
         pageframe = Frame(frame)
         pageframe.pack(side=TOP, expand=YES, fill=BOTH)
@@ -204,9 +205,9 @@ class Application(Tk, Sender):
         self.widgets.append(self.command)
         self.toolChangeWidgets.append(self.command)  # e.g. $TPW
 
-        # --- Right side ---
+        # --- Middle: canvas ---
         frame = Frame(self.paned)
-        self.paned.add(frame)
+        self.paned.add(frame, stretch="always")
 
         self.canvasContainer = Frame(frame)
         self.canvasContainer.pack(side='top', expand=True, fill='both')
@@ -216,6 +217,17 @@ class Application(Tk, Sender):
         self.canvasFrame.pack(fill='both', expand=True)
         
         self.canvas = self.canvasFrame.canvas
+
+        # --- Right side: G-code editor column ---
+        self._editorColumnOn = Utils.getBool(
+            Utils.__prg__, "editorcolumn", True)
+        self.editorColumn = Frame(self.paned)
+        editorFrame = EditorFrame(self.editorColumn, self)
+        editorFrame.pack(fill=BOTH, expand=YES)
+        self.editor = editorFrame.editor
+        self.paned.add(self.editorColumn, stretch="never", minsize=100,
+                       hide=not self._editorColumnOn, width=max(100,
+                       Utils.getInt(Utils.__prg__, "editorcolumn.width", 300)))
 
         # fist create Pages
         self.pages = {}
@@ -270,7 +282,6 @@ class Application(Tk, Sender):
         self.gstate = Page.frames["State"]
         self.control = Page.frames["Control"]
         self.abccontrol = Page.frames["abcControl"]
-        self.editor = Page.frames["Editor"].editor
         # remember the selection with each undo step
         self.gcode.undoredo.getState = self.editor.getSelection
         self.terminal = Page.frames["Terminal"].terminal
@@ -288,6 +299,10 @@ class Application(Tk, Sender):
             else:
                 side = LEFT
             self.ribbon.addPage(self.pages[name], side)
+
+        # Before restoring the last page, which already needs them
+        self.bind("<<ChangePage>>", self.updateEditorColumn, add="+")
+        self.bind("<<PageReselect>>", self.pageReselect)
 
         # Restore last page
         # Select "Probe:Probe" tab to show the dialogs!
@@ -520,8 +535,6 @@ class Application(Tk, Sender):
         self.monitorSerial()
         self.canvasFrame.toggleDrawFlag()
 
-        self.paned.sash_place(0, Utils.getInt(Utils.__prg__, "sash", 340), 0)
-
         # Auto start pendant and serial
         if Utils.getBool("Connection", "pendant"):
             self.startPendant(False)
@@ -707,6 +720,23 @@ class Application(Tk, Sender):
                 self.bind(f"<{key}>", lambda e, s=self, c=value: s.execute(c))
 
     # -----------------------------------------------------------------------
+    # G-code editor column (right of the canvas) is toggled by clicking the
+    # Editor tab while it is already active. The Editor page has nothing in
+    # the left pane, so that is hidden there.
+    # -----------------------------------------------------------------------
+    def pageReselect(self, event=None):
+        if self.ribbon.getActivePage().name == "Editor":
+            self._editorColumnOn = not self._editorColumnOn
+            self.updateEditorColumn()
+
+    # -----------------------------------------------------------------------
+    def updateEditorColumn(self, event=None):
+        editorPage = self.ribbon.getActivePage().name == "Editor"
+        self.paned.paneconfigure(self.leftPane, hide=editorPage)
+        self.paned.paneconfigure(self.editorColumn,
+                                 hide=not self._editorColumnOn)
+
+    # -----------------------------------------------------------------------
     def showUserFile(self):
         webbrowser.open(Utils.iniUser)
         # os.startfile(Utils.iniUser)
@@ -753,7 +783,12 @@ class Application(Tk, Sender):
         # Program
         Utils.setInt(Utils.__prg__, "width", str(self.winfo_width()))
         Utils.setInt(Utils.__prg__, "height", str(self.winfo_height()))
-        Utils.setInt(Utils.__prg__, "sash", str(self.paned.sash_coord(0)[0]))
+        # widths of the side panes (kept by Tk even while hidden)
+        for name, pane in (("sash", self.leftPane),
+                           ("editorcolumn.width", self.editorColumn)):
+            if pane.winfo_width() > 1:   # 1 = never shown
+                Utils.setInt(Utils.__prg__, name, str(pane.winfo_width()))
+        Utils.setBool(Utils.__prg__, "editorcolumn", self._editorColumnOn)
 
         # save windowState (do not persist minimized, or next launch stays hidden)
         state = str(self.wm_state())
@@ -1459,6 +1494,8 @@ class Application(Tk, Sender):
         R("ISO1", lambda a, args, o: a.canvasFrame.viewISO1())
         R("ISO2", lambda a, args, o: a.canvasFrame.viewISO2())
         R("ISO3", lambda a, args, o: a.canvasFrame.viewISO3())
+        R("ISO4", lambda a, args, o: a.canvasFrame.viewISO4())
+        R("FRONT", lambda a, args, o: a.canvasFrame.viewFront())
         R("LOAD", A.cmdLoad, 2)
         R("MIRROR", A.cmdMirror, 3)
         R("ORDER", A.cmdOrder, 2)
@@ -2145,6 +2182,22 @@ class Application(Tk, Sender):
     # -----------------------------------------------------------------------
     def reload(self, event=None):
         self.load(self.gcode.filename)
+
+    # -----------------------------------------------------------------------
+    def loadFiles(self, filenames):
+        """Open the first G-code-type file (G-code, DXF, SVG, Gerber,
+        Excellon...), import the other ones before its Footer, as
+        File > Import, then load the probe and orient files."""
+        gcode = [fn for fn in filenames
+                 if fileformats.find(fn).target == "gcode"]
+        if gcode:
+            self.load(gcode[0])
+        for filename in gcode[1:]:
+            self.editor.selectClear()  # import at the end
+            self.importFile(filename)
+        for filename in filenames:
+            if filename not in gcode:
+                self.load(filename)
 
     # -----------------------------------------------------------------------
     def importFile(self, filename=None):
